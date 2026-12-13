@@ -19,3 +19,5 @@ class ChannelWelcome(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Подписчик нажал «Получить полезные материалы» — админ это сообщение уже не убирает.
+    materials_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

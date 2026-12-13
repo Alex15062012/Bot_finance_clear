@@ -67,12 +67,17 @@ class BotLifecycleScenario(Scenario):
             platform_user_id=platform_user_id,
             payload={"payload": ctx.update.get("payload")},
         )
+        from app.config import get_settings
         from app.scenarios.new_subscriber import (
             delete_channel_welcomes,
             deliver_materials_offer,
         )
 
-        await delete_channel_welcomes(ctx, platform_user_id)
+        payload = str(ctx.update.get("payload") or "").strip()
+        if payload == get_settings().materials_start_payload:
+            await delete_channel_welcomes(
+                ctx, platform_user_id, opened_materials=True
+            )
         # Личное предложение — если приветствие в канал не удалось отправить.
         if user.subscribed_at and not user.welcome_sent:
             await deliver_materials_offer(ctx, user, platform_user_id)

@@ -44,6 +44,7 @@ class _Messaging:
         self.chat_ids: list[int | None] = []
         self.names: list[str] = []
         self.buttons: list[list[str] | None] = []
+        self.extra_rows: list = []
 
     async def safe_send_templated(self, user_id, code, **kwargs):
         self.codes.append(code)
@@ -51,16 +52,22 @@ class _Messaging:
         variables = kwargs.get("variables") or {}
         self.names.append(variables.get("name"))
         self.buttons.append(kwargs.get("button_codes"))
+        self.extra_rows.append(kwargs.get("extra_rows"))
         return {"message": {"body": {"mid": "m1"}}}
 
 
 class _DeleteApi:
     def __init__(self):
         self.deleted: list[str] = []
+        self.notifications: list[str] = []
 
     async def delete_message(self, message_id: str):
         self.deleted.append(message_id)
         return {"success": True}
+
+    async def answer_callback(self, callback_id: str, notification: str | None = None):
+        if notification:
+            self.notifications.append(notification)
 
 
 @pytest.fixture
@@ -107,6 +114,7 @@ async def test_new_subscriber_in_tracked_channel_gets_materials_offer(session):
     assert messaging.chat_ids == [-100]
     assert messaging.names == ["Анна"]
     assert messaging.buttons == [["useful_materials"]]
+    assert messaging.extra_rows == [None]
 
 
 @pytest.mark.asyncio
@@ -208,6 +216,7 @@ async def test_channel_welcome_is_deleted_when_subscriber_opens_bot(session):
 
     started = {
         "update_type": "bot_started",
+        "payload": "materials",
         "chat_id": 50,
         "user": {"user_id": 42, "name": "Анна", "username": "anna"},
     }
@@ -219,7 +228,142 @@ async def test_channel_welcome_is_deleted_when_subscriber_opens_bot(session):
     assert messaging.codes == []
     row = (await session.execute(select(ChannelWelcome))).scalar_one()
     assert row.deleted_at is not None
+    assert row.materials_opened_at is not None
     assert row.platform_chat_id == -100
+
+
+@pytest.mark.asyncio
+async def test_opening_bot_without_materials_keeps_channel_welcome(session):
+    session.add(
+        ChannelWelcome(
+            platform_user_id=42,
+            platform_chat_id=-100,
+            message_id="m1",
+        )
+    )
+    await session.flush()
+    api = _DeleteApi()
+    started = {
+        "update_type": "bot_started",
+        "chat_id": 50,
+        "user": {"user_id": 42, "name": "Анна"},
+    }
+    ctx = _ctx(session, _Messaging(), started)
+    ctx.api = api
+    assert await BotLifecycleScenario().handle(ctx) is False
+    assert api.deleted == []
+    row = (await session.execute(select(ChannelWelcome))).scalar_one()
+    assert row.deleted_at is None
+
+
+def _remove_click(user_id: int, *, mid: str = "m1") -> dict:
+    return {
+        "update_type": "message_callback",
+        "callback": {
+            "callback_id": "cb",
+            "payload": "welcome_remove:m1",
+            "user": {"user_id": user_id, "name": "Кто-то"},
+        },
+        "message": {"body": {"mid": mid}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_remove_button_is_sent_only_to_admin(session):
+    session.add(
+        BotGroup(platform_chat_id=-100, chat_type="channel", status="active", title="Канал")
+    )
+    users = UserService(session)
+    admin, _ = await users.get_or_create(7, name="Админ")
+    admin.is_admin = True
+    await session.flush()
+
+    class _NotifyApi:
+        def __init__(self):
+            self.user_ids: list[int] = []
+            self.payloads: list[str] = []
+
+        async def send_message_to_user(self, user_id, text, **kwargs):
+            self.user_ids.append(user_id)
+            buttons = ((kwargs.get("attachments") or [{}])[0].get("payload") or {}).get("buttons") or []
+            for row in buttons:
+                for button in row:
+                    self.payloads.append(str(button.get("payload")))
+            return {"ok": True}
+
+    api = _NotifyApi()
+    ctx = _ctx(session, _Messaging(), _added(-100))
+    ctx.api = api
+    ctx.users = users
+    assert await NewSubscriberScenario().handle(ctx) is True
+    assert 7 in api.user_ids
+    assert 42 not in api.user_ids
+    assert api.payloads
+    assert set(api.payloads) == {"welcome_remove:m1"}
+
+
+@pytest.mark.asyncio
+async def test_admin_removes_unopened_channel_welcome(session):
+    session.add(
+        ChannelWelcome(
+            platform_user_id=42,
+            platform_chat_id=-100,
+            message_id="m1",
+        )
+    )
+    users = UserService(session)
+    admin, _ = await users.get_or_create(7, name="Админ")
+    admin.is_admin = True
+    await session.flush()
+    api = _DeleteApi()
+    ctx = _ctx(session, _Messaging(), _remove_click(7))
+    ctx.api = api
+    ctx.users = users
+    assert await NewSubscriberScenario().handle(ctx) is True
+    assert api.deleted == ["m1"]
+    assert api.notifications == ["Сообщение убрано из канала."]
+    row = (await session.execute(select(ChannelWelcome))).scalar_one()
+    assert row.deleted_at is not None
+
+
+@pytest.mark.asyncio
+async def test_subscriber_cannot_remove_channel_welcome(session):
+    session.add(
+        ChannelWelcome(
+            platform_user_id=42,
+            platform_chat_id=-100,
+            message_id="m1",
+        )
+    )
+    await session.flush()
+    api = _DeleteApi()
+    ctx = _ctx(session, _Messaging(), _remove_click(42))
+    ctx.api = api
+    assert await NewSubscriberScenario().handle(ctx) is True
+    assert api.deleted == []
+    assert "только администратор" in api.notifications[0]
+
+
+@pytest.mark.asyncio
+async def test_admin_cannot_remove_welcome_after_materials_opened(session):
+    session.add(
+        ChannelWelcome(
+            platform_user_id=42,
+            platform_chat_id=-100,
+            message_id="m1",
+            materials_opened_at=datetime.now(timezone.utc),
+        )
+    )
+    users = UserService(session)
+    admin, _ = await users.get_or_create(7, name="Админ")
+    admin.is_admin = True
+    await session.flush()
+    api = _DeleteApi()
+    ctx = _ctx(session, _Messaging(), _remove_click(7))
+    ctx.api = api
+    ctx.users = users
+    assert await NewSubscriberScenario().handle(ctx) is True
+    assert api.deleted == []
 
 
 @pytest.mark.asyncio

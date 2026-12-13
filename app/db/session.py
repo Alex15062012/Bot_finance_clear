@@ -89,3 +89,9 @@ async def init_db() -> None:
             "materials_list_message_id",
             "materials_list_message_id VARCHAR(128)",
         )
+        await _ensure_column(
+            conn,
+            "channel_welcomes",
+            "materials_opened_at",
+            "materials_opened_at TIMESTAMP",
+        )

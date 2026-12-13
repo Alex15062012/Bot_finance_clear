@@ -5,16 +5,19 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
+from app.admin_access import is_bot_admin
 from app.db.models import UserState
 from app.db.models.channel_welcome import ChannelWelcome
-from app.max_api.client import MaxApiError
-from app.max_api.types import extract_user, sent_message_mid
+from app.max_api.client import MaxApiError, callback_button, inline_keyboard
+from app.max_api.types import extract_message_id, extract_user, sent_message_mid
 from app.scenarios.base import Scenario, ScenarioContext
 
 logger = logging.getLogger(__name__)
 
 # Два одинаковых user_added подряд не публикуют второе приветствие.
 _REPEAT_GUARD = timedelta(minutes=2)
+REMOVE_BUTTON_TEXT = "Убрать из канала"
+REMOVE_PAYLOAD = "welcome_remove"
 
 
 class NewSubscriberScenario(Scenario):
@@ -22,6 +25,8 @@ class NewSubscriberScenario(Scenario):
 
     async def handle(self, ctx: ScenarioContext) -> bool:
         update = ctx.update
+        if update.get("update_type") == "message_callback":
+            return await remove_channel_welcome_by_admin(ctx)
         if update.get("update_type") != "user_added":
             return False
 
@@ -142,10 +147,163 @@ async def post_channel_welcome(
         payload={"chat_id": chat_id, "message_id": message_id, "where": "channel"},
     )
     await ctx.session.flush()
+    if message_id:
+        await _notify_admins_about_welcome(ctx, nick, message_id, platform_user_id)
     return True
 
 
-async def delete_channel_welcomes(ctx: ScenarioContext, platform_user_id: int) -> None:
+async def remove_channel_welcome_by_admin(ctx: ScenarioContext) -> bool:
+    """Убирает приветствие из канала. Кнопка действует только для администратора и только пока подписчик не открыл материалы."""
+    callback = ctx.update.get("callback") or {}
+    raw_payload = str(callback.get("payload") or "")
+    if raw_payload != REMOVE_PAYLOAD and not raw_payload.startswith(f"{REMOVE_PAYLOAD}:"):
+        return False
+
+    callback_id = callback.get("callback_id")
+
+    async def _answer(text: str) -> None:
+        if not callback_id:
+            return
+        try:
+            await ctx.api.answer_callback(str(callback_id), notification=text)
+        except Exception:
+            logger.warning("Не удалось ответить на кнопку удаления приветствия")
+
+    message_id = (
+        raw_payload.split(":", 1)[1]
+        if raw_payload.startswith(f"{REMOVE_PAYLOAD}:")
+        else extract_message_id(ctx.update)
+    )
+    row = None
+    if message_id:
+        row = (
+            await ctx.session.execute(
+                select(ChannelWelcome).where(
+                    ChannelWelcome.message_id == message_id,
+                    ChannelWelcome.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+    if row is None or row.materials_opened_at is not None:
+        await _answer("Сообщение уже нельзя убрать: подписчик открыл материалы или его уже удалили.")
+        return True
+
+    clicker = extract_user(ctx.update) or {}
+    try:
+        clicker_id = int(clicker.get("user_id"))
+    except (TypeError, ValueError):
+        await _answer("Не удалось определить, кто нажал кнопку.")
+        return True
+
+    if not await _may_remove_welcome(ctx, clicker_id, int(row.platform_chat_id)):
+        await _answer("Убрать сообщение из канала может только администратор.")
+        return True
+
+    method = getattr(ctx.api, "delete_message", None)
+    if method is None:
+        await _answer("Не удалось удалить сообщение.")
+        return True
+    try:
+        await method(row.message_id)
+    except MaxApiError as exc:
+        logger.warning(
+            "Admin welcome delete failed message_id=%s status=%s",
+            row.message_id,
+            exc.status_code,
+        )
+        await _answer("Не удалось удалить сообщение из канала.")
+        return True
+    except Exception:
+        logger.exception("Admin welcome delete failed message_id=%s", row.message_id)
+        await _answer("Не удалось удалить сообщение из канала.")
+        return True
+
+    row.deleted_at = datetime.now(timezone.utc)
+    await ctx.session.flush()
+    await _answer("Сообщение убрано из канала.")
+    return True
+
+
+async def _notify_admins_about_welcome(
+    ctx: ScenarioContext,
+    nick: str,
+    message_id: str,
+    subscriber_id: int,
+) -> None:
+    """Кнопка удаления уходит в личку администраторам: на посте канала её видели бы все."""
+    api = ctx.api
+    if api is None:
+        return
+    text = (
+        f"В канале опубликовано приветствие для {nick}. "
+        "Если подписчик не нажмёт «Получить полезные материалы», "
+        "это сообщение можно убрать из канала."
+    )
+    buttons = inline_keyboard(
+        [[callback_button(REMOVE_BUTTON_TEXT, f"{REMOVE_PAYLOAD}:{message_id}")]]
+    )
+    for admin_id in await _bot_admin_ids(ctx):
+        if admin_id == subscriber_id:
+            continue
+        admin = await ctx.users.get_by_platform_id(admin_id)
+        try:
+            if admin is not None and admin.dialog_chat_id:
+                await api.send_message_to_chat(
+                    int(admin.dialog_chat_id),
+                    text,
+                    attachments=[buttons],
+                    format=None,
+                )
+            else:
+                await api.send_message_to_user(
+                    admin_id,
+                    text,
+                    attachments=[buttons],
+                    format=None,
+                )
+        except Exception:
+            logger.exception("Не удалось отправить кнопку удаления администратору %s", admin_id)
+
+
+async def _bot_admin_ids(ctx: ScenarioContext) -> set[int]:
+    from app.admin_access import parse_admin_ids
+    from app.config import get_settings
+    from app.db.models import User
+
+    ids = set(parse_admin_ids(get_settings().admin_platform_user_ids))
+    rows = (
+        await ctx.session.execute(
+            select(User.platform_user_id).where(User.is_admin.is_(True))
+        )
+    ).scalars()
+    ids.update(int(item) for item in rows)
+    return ids
+
+
+async def _may_remove_welcome(ctx: ScenarioContext, platform_user_id: int, chat_id: int) -> bool:
+    user = await ctx.users.get_by_platform_id(platform_user_id)
+    if is_bot_admin(platform_user_id, user=user):
+        return True
+    method = getattr(ctx.api, "get_chat_admins", None)
+    if method is None:
+        return False
+    try:
+        payload = await method(int(chat_id))
+    except Exception:
+        logger.exception("Не удалось прочитать администраторов канала %s", chat_id)
+        return False
+    from app.services.bot_groups import _admin_user_ids
+
+    admin_ids = _admin_user_ids(payload) or []
+    return platform_user_id in admin_ids
+
+
+async def delete_channel_welcomes(
+    ctx: ScenarioContext,
+    platform_user_id: int,
+    *,
+    opened_materials: bool = False,
+) -> None:
     """Удаляет приветствия канала после того, как подписчик открыл бота."""
     rows = list(
         (
@@ -165,6 +323,8 @@ async def delete_channel_welcomes(ctx: ScenarioContext, platform_user_id: int) -
         return
     now = datetime.now(timezone.utc)
     for row in rows:
+        if opened_materials:
+            row.materials_opened_at = now
         try:
             await method(row.message_id)
         except MaxApiError as exc:

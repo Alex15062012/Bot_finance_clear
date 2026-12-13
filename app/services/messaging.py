@@ -103,6 +103,7 @@ class MessagingService:
         *,
         variables: dict[str, Any] | None = None,
         button_codes: list[str] | None = None,
+        extra_rows: list[list[dict[str, Any]]] | None = None,
         chat_id: int | None = None,
     ) -> dict[str, Any]:
         template = await self.content.get_message(message_code)
@@ -122,6 +123,8 @@ class MessagingService:
                 built = await self._build_button(button)
                 if built:
                     rows.append([built])
+            if extra_rows:
+                rows.extend(extra_rows)
             if rows:
                 attachments.append(inline_keyboard(rows))
 
